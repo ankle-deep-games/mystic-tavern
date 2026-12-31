@@ -14,6 +14,7 @@ import {
   startGame,
   submitAction,
   type ClientCommand,
+  type GameSnapshot,
   type GameState
 } from "@adg/game-core";
 import { Client, Room } from "colyseus";
@@ -28,11 +29,13 @@ const commandSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("choose-character"), roleId, portrait }),
   z.object({ type: z.literal("set-ready"), ready: z.boolean() }),
   z.object({ type: z.literal("start-game") }),
-  z.object({ type: z.literal("advance-story") }),
+  z.object({ type: z.literal("advance-story"), introIndex: z.int().nonnegative() }),
   z.object({ type: z.literal("cast-vote"), choiceId }),
   z.object({ type: z.literal("continue-after-choice") }),
   z.object({
     type: z.literal("combat-action"),
+    round: z.int().positive(),
+    deadline: z.int(),
     action: z.object({ abilityId: z.string().min(1).max(40), targetId: z.string().min(1).max(80).optional() })
   }),
   z.object({ type: z.literal("play-again") })
@@ -42,11 +45,18 @@ const joinOptions = z.object({ name: z.string().trim().min(1).max(18) });
 
 const CODE_CHARACTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
-function generateRoomCode(): string {
-  return Array.from(
-    { length: 4 },
-    () => CODE_CHARACTERS[randomInt(CODE_CHARACTERS.length)]
-  ).join("");
+// Colyseus registers a room after onCreate. Claim synchronously so concurrent
+// creations in this single server process cannot overwrite each other's IDs.
+const activeCodes = new Set<string>();
+
+function reserveRoomCode(): string {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const code = Array.from({ length: 4 }, () => CODE_CHARACTERS[randomInt(CODE_CHARACTERS.length)]).join("");
+    if (activeCodes.has(code)) continue;
+    activeCodes.add(code);
+    return code;
+  }
+  throw new GameRuleError("Could not allocate a party code. Please try again.");
 }
 
 export class GameRoom extends Room {
@@ -55,14 +65,14 @@ export class GameRoom extends Room {
   private roundTimer: ReturnType<typeof setTimeout> | null = null;
 
   onCreate(): void {
-    this.roomId = generateRoomCode();
+    this.roomId = reserveRoomCode();
     this.game = createGame(this.roomId);
 
     this.onMessage("command", (client, payload) =>
       this.handleCommand(client, payload)
     );
     this.onMessage("request-state", (client) =>
-      client.send("game-state", this.game)
+      client.send("game-state", this.snapshot())
     );
   }
 
@@ -73,16 +83,14 @@ export class GameRoom extends Room {
     this.publish();
   }
 
-  async onDrop(client: Client): Promise<void> {
+  onDrop(client: Client): void {
     if (!this.game.players[client.sessionId]) return;
     setConnected(this.game, client.sessionId, false);
     this.publish();
-    try {
-      await this.allowReconnection(client, 30);
-    } catch {
-      removePlayer(this.game, client.sessionId);
-      this.publish();
-    }
+    // Colyseus 0.18 invokes onLeave after expiry as well as on explicit leave.
+    this.allowReconnection(client, 30).catch(() => {
+      // Also covers a socket closing before the join acknowledgement.
+    });
   }
 
   onReconnect(client: Client): void {
@@ -97,6 +105,7 @@ export class GameRoom extends Room {
   }
 
   onDispose(): void {
+    activeCodes.delete(this.roomId);
     this.clearRoundTimer();
   }
 
@@ -120,6 +129,7 @@ export class GameRoom extends Room {
           startGame(this.game, client.sessionId);
           break;
         case "advance-story":
+          if (command.introIndex !== this.game.introIndex) throw new GameRuleError("The story has already moved on.");
           advanceStory(this.game, client.sessionId);
           break;
         case "cast-vote":
@@ -129,6 +139,10 @@ export class GameRoom extends Room {
           continueAfterChoice(this.game, client.sessionId);
           break;
         case "combat-action": {
+          const battle = this.game.battle;
+          if (!battle || battle.round !== command.round || battle.deadline !== command.deadline || Date.now() >= battle.deadline) {
+            throw new GameRuleError("That planning window has closed.");
+          }
           const everyoneLocked = submitAction(this.game, client.sessionId, command.action);
           if (everyoneLocked) this.resolveNow();
           break;
@@ -154,16 +168,17 @@ export class GameRoom extends Room {
     const battle = this.game.battle;
     if (!battle || this.roundTimer) return;
     const delay = Math.max(0, battle.deadline - Date.now());
-    this.roundTimer = setTimeout(() => {
+    const timer = setTimeout(() => {
+      if (this.roundTimer !== timer) return;
       this.roundTimer = null;
-      try {
+      if (this.game.battle !== battle) return;
+      if (Date.now() >= battle.deadline) {
         resolveRound(this.game);
         this.publish();
-        this.scheduleRoundTimer();
-      } catch {
-        // The phase may have moved on while the timeout was queued.
       }
+      this.scheduleRoundTimer();
     }, delay);
+    this.roundTimer = timer;
   }
 
   private clearRoundTimer(): void {
@@ -172,7 +187,11 @@ export class GameRoom extends Room {
     this.roundTimer = null;
   }
 
+  private snapshot(): GameSnapshot {
+    return { ...this.game, serverTime: Date.now() };
+  }
+
   private publish(): void {
-    this.broadcast("game-state", this.game);
+    this.broadcast("game-state", this.snapshot());
   }
 }
