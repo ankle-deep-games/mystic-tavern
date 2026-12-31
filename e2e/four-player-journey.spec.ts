@@ -111,6 +111,73 @@ test("restores a rotated reconnect token on reload and isolates simultaneous par
   await Promise.all([leader, friend, other].map(p => p.context().close()));
 });
 
+test("a temporary 503 preserves the same party seat for a reload", async ({ browser }) => {
+  const { page: leader } = await newTraveler(browser, "Leader");
+  const { page: friend } = await newTraveler(browser, "Friend");
+  await leader.getByRole("button", { name: "Create a party" }).click();
+  const code = await leader.locator(".code").innerText();
+  const joined = friend.waitForResponse("**/matchmake/joinById/*");
+  await join(friend, code);
+  const { sessionId } = await (await joined).json();
+  expect(sessionId).toBeTruthy();
+  await friend.getByRole("button", { name: /Archer/ }).click();
+  await friend.getByRole("button", { name: "Ready up" }).click();
+  await expect(friend.getByRole("button", { name: "Not ready" })).toBeVisible();
+  const saved = () => friend.evaluate(() => localStorage.getItem("adg-reconnection-token"));
+  const original = await saved();
+  expect(original).toBeTruthy();
+
+  await friend.route("**/matchmake/reconnect/**", route => route.fulfill({
+    status: 503, contentType: "text/plain", body: "Service unavailable"
+  }), { times: 1 });
+  await friend.reload();
+  await expect(friend.getByRole("alert")).toContainText("Reload to retry");
+  expect((await saved()) === original).toBe(true);
+
+  const resumed = friend.waitForResponse("**/matchmake/reconnect/*");
+  await friend.reload();
+  const reservation = await (await resumed).json();
+  expect(reservation.sessionId).toBe(sessionId);
+  await expect(friend.locator(".code")).toHaveText(code);
+  await expect(friend.locator(".role-card.selected")).toContainText("Archer");
+  await expect(friend.getByRole("button", { name: "Not ready" })).toBeVisible();
+  await expect(leader.locator(".party-seats")).toContainText("Friend");
+  await expect(leader.locator(".seat-count")).toHaveText("2 / 4 seats");
+  const rotated = await saved();
+  expect(rotated).toBeTruthy();
+  expect(rotated === original).toBe(false);
+  await Promise.all([leader, friend].map(p => p.context().close()));
+});
+
+test("gateway timeouts sharing Colyseus rejection codes still allow retry", async ({ page }) => {
+  await page.goto("/");
+  await page.evaluate(() => localStorage.setItem("adg-reconnection-token", "ABCD:temporary"));
+  for (const status of [522, 524]) {
+    await page.route("**/matchmake/reconnect/**", route => route.fulfill({
+      status, contentType: "text/html", body: "Gateway timeout"
+    }), { times: 1 });
+    await page.reload();
+    await expect(page.getByRole("alert")).toContainText("Reload to retry");
+    expect(await page.evaluate(() => localStorage.getItem("adg-reconnection-token"))).toBe("ABCD:temporary");
+  }
+});
+
+test("clears malformed tokens and tokens rejected by a live room", async ({ page, browser }) => {
+  await page.goto("/");
+  await page.getByLabel("Traveler name").fill("Host");
+  await page.getByRole("button", { name: "Create a party" }).click();
+  const code = await page.locator(".code").innerText();
+  const guest = await browser.newPage();
+  await guest.goto("/");
+  for (const token of ["malformed", `${code}:invalid`]) {
+    await guest.evaluate(value => localStorage.setItem("adg-reconnection-token", value), token);
+    await guest.reload();
+    await expect(guest.getByRole("alert")).toContainText(token === "malformed" ? "invalid" : "no longer available");
+    expect(await guest.evaluate(() => localStorage.getItem("adg-reconnection-token"))).toBeNull();
+  }
+  await guest.close();
+});
+
 test("four players complete the shared tracer-bullet adventure", async ({ browser }) => {
   const travelers = await Promise.all([
     newTraveler(browser, "Jordan"),

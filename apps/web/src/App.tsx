@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Client, MatchMakeError, type Room } from "@colyseus/sdk";
+import { Client, ErrorCode, MatchMakeError, type Room } from "@colyseus/sdk";
 import {
   CAMP_PROMPT,
   CHOICE_RESULTS,
@@ -74,7 +74,10 @@ export function App() {
   useEffect(() => {
     const token = savedToken();
     let cancelled = false;
-    if (token) {
+    if (token !== null && !/^[A-Z0-9]{4}:[^:\s]+$/.test(token)) {
+      forgetToken(token);
+      setError("The saved party token is invalid.");
+    } else if (token) {
       setStatus("connecting");
       new Client(endpoint).reconnect(token).then((room) => {
         if (cancelled) void room.leave();
@@ -82,12 +85,11 @@ export function App() {
       }).catch((reason: unknown) => {
         if (cancelled) return;
         setStatus("disconnected");
-        // A failed network request does not mean the server released our seat.
-        if (reason instanceof MatchMakeError && !reason.code) {
-          setError("Could not reach the party. Reload to retry.");
-        } else {
+        if (reconnectRejected(reason)) {
           forgetToken(token);
-          setError("Could not rejoin the previous party.");
+          setError("Your previous party seat is no longer available.");
+        } else {
+          setError("Could not reconnect. Reload to retry within the 30-second window.");
         }
       });
     }
@@ -157,6 +159,22 @@ export function App() {
       </div>
     </main>
   );
+}
+
+function reconnectRejected(reason: unknown): boolean {
+  if (!(reason instanceof MatchMakeError)) return false;
+  // SDK 0.18 also forwards HTTP status codes as matchmaking codes. Gateways
+  // can return 522 or 524, so require a matching Colyseus rejection message.
+  if (reason.code === ErrorCode.MATCHMAKE_INVALID_ROOM_ID) {
+    return reason.message.endsWith(" has been disposed.");
+  }
+  return reason.code === ErrorCode.MATCHMAKE_EXPIRED && [
+    "reconnection token invalid or expired.",
+    "seat reservation expired.",
+    "bad reconnection token",
+    "already consumed",
+    "failed to reconnect"
+  ].includes(reason.message);
 }
 
 function savedToken() {
