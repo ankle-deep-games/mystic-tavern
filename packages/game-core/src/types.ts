@@ -42,6 +42,7 @@ export interface PlayerState {
   portrait: PortraitId;
   ready: boolean;
   connected: boolean;
+  departed: boolean;
   hp: number;
   mp: number;
   guarding: boolean;
@@ -91,14 +92,16 @@ export interface GameState {
   victory: boolean | null;
 }
 
+export type GameSnapshot = GameState & { serverTime: number };
+
 export type ClientCommand =
   | { type: "choose-character"; roleId: RoleId; portrait: PortraitId }
   | { type: "set-ready"; ready: boolean }
   | { type: "start-game" }
-  | { type: "advance-story" }
+  | { type: "advance-story"; introIndex: number }
   | { type: "cast-vote"; choiceId: ChoiceId }
   | { type: "continue-after-choice" }
-  | { type: "combat-action"; action: CombatAction }
+  | { type: "combat-action"; round: number; deadline: number; action: CombatAction }
   | { type: "play-again" };
 
 export interface CommandEnvelope {

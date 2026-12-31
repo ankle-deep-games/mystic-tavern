@@ -1,4 +1,4 @@
-import { findAbility, INTRO_LINES, ROLE_ORDER, ROLES } from "./content.js";
+import { CAMP_PROMPT, CHOICE_RESULTS, DEFEAT, findAbility, INTRO_LINES, ROLE_ORDER, ROLES, VICTORY } from "./content.js";
 import type {
   BattleId,
   ChoiceId,
@@ -41,6 +41,7 @@ export function addPlayer(state: GameState, id: string, name: string): void {
     portrait: "female",
     ready: false,
     connected: true,
+    departed: false,
     hp: 0,
     mp: 0,
     guarding: false,
@@ -52,21 +53,31 @@ export function addPlayer(state: GameState, id: string, name: string): void {
 
 export function removePlayer(state: GameState, id: string): void {
   const player = state.players[id];
-  if (!player) return;
+  if (!player || player.departed) return;
   if (state.phase === "lobby") {
     delete state.players[id];
-    if (state.hostId === id) state.hostId = Object.keys(state.players)[0] ?? null;
-    event(state, "system", `${player.name} left the party.`);
   } else {
+    // Keep the character in combat until replay, but release the human's duties.
     player.connected = false;
-    event(state, "system", `${player.name} lost their connection. They will defend until they return.`);
+    player.departed = true;
   }
+  if (state.hostId === id) {
+    state.hostId = Object.values(state.players).find(p => p.connected)?.id ?? null;
+  }
+  event(state, "system", `${player.name} left the party.`);
+  if (state.phase === "party-choice") resolveVoteIfComplete(state);
 }
 
 export function setConnected(state: GameState, id: string, connected: boolean): void {
   const player = requirePlayer(state, id);
+  if (player.departed) throw new GameRuleError("This seat has expired.");
   player.connected = connected;
-  if (connected) event(state, "system", `${player.name} rejoined the party.`);
+  if (connected) {
+    state.hostId ??= id;
+    event(state, "system", `${player.name} rejoined the party.`);
+  } else {
+    event(state, "system", `${player.name} disconnected. Missing actions default to a basic attack.`);
+  }
 }
 
 export function chooseCharacter(state: GameState, id: string, roleId: RoleId, portrait: PortraitId): void {
@@ -89,13 +100,15 @@ export function setReady(state: GameState, id: string, ready: boolean): void {
 
 export function canStart(state: GameState): boolean {
   const players = Object.values(state.players);
-  return players.length === 4 && players.every((player) => player.roleId && player.ready);
+  return state.phase === "lobby" && players.length === 4
+    && players.every((player) => player.connected && player.roleId && player.ready)
+    && new Set(players.map(player => player.roleId)).size === 4;
 }
 
 export function startGame(state: GameState, id: string): void {
   requirePhase(state, "lobby");
   if (state.hostId !== id) throw new GameRuleError("Only the party leader can begin.");
-  if (!canStart(state)) throw new GameRuleError("Four characters must be chosen and ready.");
+  if (!canStart(state)) throw new GameRuleError("Four connected players must choose characters and ready up.");
   for (const player of Object.values(state.players)) {
     const role = ROLES[player.roleId!];
     player.hp = role.maxHp;
@@ -117,16 +130,29 @@ export function advanceStory(state: GameState, id: string, now = Date.now()): vo
   event(state, "story", INTRO_LINES[state.introIndex]!.text);
 }
 
+// A temporary drop holds the vote open. Keep an already cast ballot on departure.
+export function voters(state: GameState): PlayerState[] {
+  return livingPlayers(state).filter(player => !player.departed || state.votes[player.id]);
+}
+
 export function castVote(state: GameState, id: string, choiceId: ChoiceId): boolean {
   requirePhase(state, "party-choice");
-  requirePlayer(state, id);
+  const player = requirePlayer(state, id);
+  if (player.hp <= 0) throw new GameRuleError("A fallen character cannot vote.");
+  if (!player.connected) throw new GameRuleError("Reconnect before voting.");
   state.votes[id] = choiceId;
-  const livingVoters = Object.values(state.players).filter((player) => player.hp > 0);
-  if (!livingVoters.every((player) => state.votes[player.id])) return false;
+  return resolveVoteIfComplete(state);
+}
 
+function resolveVoteIfComplete(state: GameState): boolean {
   const counts: Record<ChoiceId, number> = { "all-rest": 0, "rotate-watch": 0 };
-  for (const vote of Object.values(state.votes)) counts[vote] += 1;
-  const hostVote = state.hostId ? state.votes[state.hostId] : undefined;
+  let hostVote: ChoiceId | undefined;
+  for (const player of voters(state)) {
+    const vote = state.votes[player.id];
+    if (!vote) return false;
+    counts[vote] += 1;
+    if (player.id === state.hostId) hostVote = vote;
+  }
   state.resolvedChoice = counts["all-rest"] === counts["rotate-watch"]
     ? hostVote ?? "rotate-watch"
     : counts["all-rest"] > counts["rotate-watch"] ? "all-rest" : "rotate-watch";
@@ -140,9 +166,7 @@ export function castVote(state: GameState, id: string, choiceId: ChoiceId): bool
     player.mp = Math.min(role.maxMp, player.mp + Math.round(role.maxMp * ratio));
   }
   state.phase = "choice-result";
-  event(state, "story", rest
-    ? "The party sleeps deeply and wakes restored—too late to prevent the brood from gathering."
-    : "Taking turns on watch costs some rest, but the sentry spots the brood before it can mass.");
+  event(state, "story", CHOICE_RESULTS[state.resolvedChoice]);
   return true;
 }
 
@@ -155,6 +179,7 @@ export function continueAfterChoice(state: GameState, id: string, now = Date.now
 export function submitAction(state: GameState, id: string, action: CombatAction): boolean {
   requireBattlePhase(state);
   const player = requirePlayer(state, id);
+  if (!player.connected) throw new GameRuleError("Reconnect before acting.");
   if (player.hp <= 0) throw new GameRuleError("A fallen character cannot act.");
   if (!player.roleId) throw new GameRuleError("Character role is missing.");
   const ability = findAbility(player.roleId, action.abilityId);
@@ -180,11 +205,14 @@ export function resolveRound(state: GameState, random: () => number = Math.rando
   if (!state.battle) return;
   fillMissingActions(state);
   const orderedPlayers = livingPlayers(state).sort((a, b) => ROLES[b.roleId!].speed - ROLES[a.roleId!].speed);
-  for (const player of Object.values(state.players)) player.guarding = false;
 
   for (const player of orderedPlayers) {
     if (player.hp <= 0 || !player.roleId || !player.action) continue;
     const ability = findAbility(player.roleId, player.action.abilityId)!;
+    if (ability.target === "enemy" && !state.battle.enemies.some(enemy => enemy.id === player.action?.targetId && enemy.hp > 0)) {
+      event(state, "action", `${player.name} skips ${ability.name}. The target was already defeated.`);
+      continue;
+    }
     player.mp -= ability.mpCost;
     if (ability.guard) {
       player.guarding = true;
@@ -206,12 +234,12 @@ export function resolveRound(state: GameState, random: () => number = Math.rando
         target.hp = Math.max(0, target.hp - amount);
         event(state, "damage", `${player.name} uses ${ability.name} on ${target.name} for ${amount} damage.`);
       }
+      if (state.battle.enemies.every(enemy => enemy.hp <= 0)) {
+        clearRound(state);
+        finishBattle(state);
+        return;
+      }
     }
-  }
-
-  if (state.battle.enemies.every((enemy) => enemy.hp <= 0)) {
-    finishBattle(state);
-    return;
   }
 
   const enemies = state.battle.enemies.filter((enemy) => enemy.hp > 0).sort((a, b) => b.speed - a.speed);
@@ -225,17 +253,24 @@ export function resolveRound(state: GameState, random: () => number = Math.rando
     event(state, "damage", `${enemy.name} strikes ${target.name} for ${amount} damage.`);
   }
 
+  clearRound(state);
   if (livingPlayers(state).length === 0) {
     state.phase = "ending";
     state.victory = false;
     state.battle = null;
-    event(state, "story", "The crystal light gutters out. The brood claims Lantern Alley—for now.");
+    event(state, "story", DEFEAT);
     return;
   }
 
   state.battle.round += 1;
   state.battle.deadline = now + ROUND_SECONDS * 1000;
-  for (const player of Object.values(state.players)) player.action = null;
+}
+
+function clearRound(state: GameState): void {
+  for (const player of Object.values(state.players)) {
+    player.action = null;
+    player.guarding = false;
+  }
 }
 
 export function resetGame(state: GameState, id: string): void {
@@ -249,6 +284,10 @@ export function resetGame(state: GameState, id: string): void {
   state.events = [];
   state.victory = null;
   for (const player of Object.values(state.players)) {
+    if (player.departed) {
+      delete state.players[player.id];
+      continue;
+    }
     player.ready = false;
     player.hp = 0;
     player.mp = 0;
@@ -287,15 +326,15 @@ function finalEnemies(ambushed: boolean): EnemyState[] {
 function finishBattle(state: GameState): void {
   const battleId = state.battle?.id;
   state.battle = null;
-  for (const player of Object.values(state.players)) player.action = null;
   if (battleId === "alley-brawl") {
     state.phase = "party-choice";
     state.votes = {};
-    event(state, "story", "The Old Man leads the party to a ruined watch-house. Rest fully and risk an ambush, or rotate the watch and meet the brood early?");
+    event(state, "story", CAMP_PROMPT);
+    resolveVoteIfComplete(state);
   } else {
     state.phase = "ending";
     state.victory = true;
-    event(state, "story", "The Sovereign collapses. Four crystals answer one another, and dawn finally reaches Lantern Alley.");
+    event(state, "story", VICTORY);
   }
 }
 
