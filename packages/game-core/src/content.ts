@@ -1,4 +1,4 @@
-import type { RoleDefinition, RoleId } from "./types.js";
+import type { ChoiceId, RoleDefinition, RoleId } from "./types.js";
 
 export const INTRO_LINES = [
   {
@@ -18,6 +18,14 @@ export const INTRO_LINES = [
     text: "The strangers exchange one look. Whatever comes next, they face it as a party."
   }
 ] as const;
+
+export const CAMP_PROMPT = "The Old Man leads the party to a ruined watch-house.";
+export const CHOICE_RESULTS: Record<ChoiceId, string> = {
+  "all-rest": "The party sleeps deeply and wakes restored—too late to prevent the brood from gathering.",
+  "rotate-watch": "Taking turns on watch costs some rest, but the sentry spots the brood before it can mass."
+};
+export const VICTORY = "The Sovereign collapses. Four crystals answer one another, and dawn finally reaches Lantern Alley.";
+export const DEFEAT = "The crystal light gutters out. The brood claims Lantern Alley—for now.";
 
 export const ROLES: Record<RoleId, RoleDefinition> = {
   paladin: {

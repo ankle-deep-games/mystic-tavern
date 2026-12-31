@@ -42,6 +42,7 @@ export interface PlayerState {
   portrait: PortraitId;
   ready: boolean;
   connected: boolean;
+  departed: boolean;
   hp: number;
   mp: number;
   guarding: boolean;
