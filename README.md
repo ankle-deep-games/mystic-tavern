@@ -6,13 +6,13 @@ This is the tracer-bullet successor to the original Django prototype. It keeps t
 
 ## The ten-minute vertical slice
 
-1. One player creates a party and shares the room code.
+1. One player creates a party and shares the four-character room code.
 2. Four players join as guests from separate browsers or devices.
 3. Each player claims one unique role: Paladin, Black Mage, White Mage, or Archer.
 4. The party follows a short shared introduction in Lantern Alley.
 5. Everyone chooses and locks a combat action simultaneously.
 6. The server resolves the round by character speed, then executes enemy attacks.
-7. After defeating the two alley thugs, everyone votes to rest or rotate the watch.
+7. After defeating the two alley thugs, living heroes vote to rest or rotate the watch.
 8. The winning choice changes both recovery and the composition of the final encounter.
 9. The party fights the Arachnid Sovereign.
 10. The run ends with a shared victory or defeat summary and can be reset by the party leader.
@@ -50,7 +50,7 @@ apps/
   server/              Node.js, Colyseus, WebSocket room, command validation
 packages/
   game-core/           Framework-free game state, rules, content, unit tests
-e2e/                   Four independent browser contexts completing one run
+e2e/                   Four-browser journeys, validation and reconnection
 ```
 
 ## Run locally
@@ -66,7 +66,7 @@ pnpm install
 pnpm dev
 ```
 
-Open `http://127.0.0.1:5173`. Create a party in one browser, then use three private windows or other browsers to join with the displayed code.
+Open `http://127.0.0.1:5173`. Create a party and join with the displayed code from three other devices or isolated browser profiles. Tabs and private windows can share a reconnection token, so use one seat per profile.
 
 The Vite client runs on port `5173` during development. The Colyseus HTTP and WebSocket server runs on port `2567`.
 
@@ -80,7 +80,7 @@ pnpm exec playwright install chromium
 pnpm test:e2e
 ```
 
-The end-to-end test creates four isolated browser contexts, joins all four players to the same room, assigns every role, advances shared dialogue, completes both battles, resolves the cooperative vote, and asserts the victory summary.
+The tests cover deterministic game rules, Colyseus room lifecycles with a controlled clock, and Chromium playthroughs. The four-browser journey exercises both camp choices, shared victories, reloading and replay on phone, tablet and desktop layouts.
 
 ## Production container
 
@@ -97,14 +97,18 @@ Any production host must support long-lived WebSocket connections. Because activ
 
 ## Game rules
 
-- A room contains at most four players and cannot start until all four unique roles are ready.
-- Every living player locks one action per round.
-- A twenty-second deadline assigns a safe basic attack to players who have not acted, including disconnected players.
-- Player actions resolve from highest speed to lowest speed, followed by living enemies.
-- The Paladin can guard, the Black Mage can spend MP for burst damage, the White Mage can heal any living ally, and the Archer can damage the whole enemy line.
-- `All rest` fully restores the party but gives the Sovereign time to gather a minion.
-- `Rotate the watch` restores less health and mana but removes the minion from the final encounter.
-- A tied vote follows the party leader's selection.
+- All four players must be connected, have distinct roles and be ready. The leader starts the game, advances dialogue and resets the room at the ending.
+- Living heroes can revise their action until everyone locks or the twenty-second window closes. The server fills missing actions with free basic attacks, including for disconnected players.
+- Heroes act from highest to lowest speed, then living enemies do the same. A defeated target cancels the attack without spending MP or switching targets. The last enemy falling ends the battle immediately.
+- The Paladin can guard for one round, the Black Mage can spend MP for burst damage, the White Mage can heal any living ally, and the Archer can damage the whole enemy line.
+- Living heroes vote at camp. Votes can change until the last ballot arrives. A tie follows the leader’s vote, defaulting to `Rotate the watch` if the leader has no vote.
+- `All rest` fully restores living heroes and adds a minion to the final battle. `Rotate the watch` adds 45% of maximum HP and MP, rounded and capped, and leaves the Sovereign alone. Neither choice revives fallen heroes.
+
+### Losing a connection
+
+A temporary drop reserves the seat, leadership and any pending vote for thirty seconds. Reopen the game in the same browser profile to resume. Selecting **Leave** or letting the reservation expire passes leadership to the next connected player. If everyone is offline, the first to return takes over when leadership is vacant.
+
+In the lobby a departure frees the role. During a run the character stays in combat, submitted actions and votes stand, and the party stops waiting for an uncast ballot. Replay releases departed seats and retains the other players’ characters and portraits. Everyone must ready up again.
 
 ## What happened to Django?
 
